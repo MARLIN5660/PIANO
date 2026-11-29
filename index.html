@@ -125,7 +125,7 @@ summary::-webkit-details-marker{display:none}
 <header>
   <button class="hdbtn" id="bk" data-a="back" hidden aria-label="Indietro"><svg class="ic" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
   <h1 id="ttl">Studio pianoforte</h1>
-  <span class="cloud" id="cloud" data-a="tab" data-v="opzioni"></span>
+  <button class="cloud" id="cloud" data-a="syncnow" style="border:0;font:inherit;font-size:13px;cursor:pointer"></button>
 </header>
 <main id="app"></main>
 <div id="timer" hidden>
@@ -143,7 +143,7 @@ summary::-webkit-details-marker{display:none}
 <input type="file" id="fimp" accept=".json,application/json" hidden>
 <script>
 'use strict';
-const APPV='1.3';
+const APPV='1.4';
 /* ---------- utilità ---------- */
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -219,7 +219,7 @@ async function changed(){D.savedAt=Date.now();await kvSet('data',D);C.pc.dirty=t
 const GHREPO='MARLIN5660/PIANO-DATI',GHN=i=>`studio-piano-${i}.json`;
 const b64e=s=>btoa(unescape(encodeURIComponent(s))),b64d=s=>decodeURIComponent(escape(atob(String(s).replace(/\s/g,''))));
 async function gh(path,opts={}){
-  const r=await fetch(`https://api.github.com/repos/${C.pc.repo||GHREPO}/contents/${path}`,{cache:'no-store',...opts,headers:{'Accept':'application/vnd.github+json','Authorization':'Bearer '+C.pc.tok,...(opts.headers||{})}});
+  const r=await fetch(`https://api.github.com/repos/${C.pc.repo||GHREPO}/contents/${path}`+(opts.method?'':`?ref=main&_=${Date.now()}`),{cache:'no-store',...opts,headers:{'Accept':'application/vnd.github+json','Authorization':'Bearer '+C.pc.tok,...(opts.headers||{})}});
   if(r.status===404&&!opts.method)return null;
   if(!r.ok){let det='';try{det=(await r.json()).message||''}catch(x){}const e=new Error((r.status===401?'Chiave non valida o scaduta':r.status===403||r.status===404?'La chiave non può scrivere in '+(C.pc.repo||GHREPO):'Errore GitHub '+r.status)+(det?' ('+det+')':''));e.code=r.status;throw e}
   return r.json();
@@ -235,10 +235,13 @@ async function pcSave(){
   }
   C.pc.slot=slot;C.pc.last=new Date().toISOString();C.pc.dirty=false;C.pc.err='';await saveCfg();
 }
-async function pcLoadLatest(){
-  const fs=await ghFiles();let best=null,bn=0;
+let seen='';
+async function pcLoadLatest(force){
+  const fs=await ghFiles(),sig=JSON.stringify(fs);
+  if(!force&&sig===seen)return null;
+  let best=null,bn=0;
   for(const n of Object.keys(fs)){const f=await gh(n);if(!f)continue;try{const d=JSON.parse(b64d(f.content));if(!best||(d.savedAt||0)>(best.savedAt||0)){best=d;bn=+n.match(/\d/)[0]}}catch(e){}}
-  if(bn)C.pc.slot=bn;return best;
+  seen=sig;if(bn)C.pc.slot=bn;return best;
 }
 async function pcConnect(tok){
   C.pc.tok=String(tok||'').trim();C.pc.err='';if(!C.pc.tok)return toast('Incolla prima la chiave');
@@ -246,8 +249,15 @@ async function pcConnect(tok){
   catch(e){C.pc.tok='';await saveCfg();toast(e.message)}
   rr();
 }
+// unisce i dati di due dispositivi: tutte le sessioni, per ogni passo il dato più recente, il percorso del salvataggio più nuovo
+function merge(a,b){
+  const del=[...new Set([...(a.del||[]),...(b.del||[])])];const ss=new Map();[...(a.sessions||[]),...(b.sessions||[])].forEach(w=>{if(!del.includes(w.id))ss.set(w.id,w)});
+  const mem={...(a.mem||{})};Object.entries(b.mem||{}).forEach(([k,x])=>{if(!mem[k]||(x.data||'')>(mem[k].data||''))mem[k]=x});
+  const nb=(b.savedAt||0)>(a.savedAt||0);
+  return{v:1,savedAt:Math.max(a.savedAt||0,b.savedAt||0),cur:{...(nb?b.cur:a.cur)},sessions:[...ss.values()].sort((x,y)=>x.data<y.data?1:-1),mem,del};
+}
 let cloudT,busy=false;
-function cloudSoon(){clearTimeout(cloudT);cloudT=setTimeout(cloudSync,2500);cloudBadge()}
+function cloudSoon(){clearTimeout(cloudT);cloudT=setTimeout(cloudSync,800);cloudBadge()}
 async function cloudSync(first){
   if(!pcOn()||busy||!navigator.onLine){cloudBadge();return}
   busy=true;cloudBadge('sync');
@@ -275,7 +285,7 @@ function cloudBadge(st){
   if(st==='sync'){b.textContent='☁ sincronizzo…';return}
   if(C.pc.err){b.textContent='☁ da sistemare';b.classList.add('err');return}
   if(C.pc.dirty){b.textContent=navigator.onLine?'☁ da salvare':'☁ offline';return}
-  b.textContent='☁ salvato';b.classList.add('ok');
+  b.textContent='☁ aggiornato ↻';b.classList.add('ok');
 }
 /* ---------- logica ---------- */
 const stepOf=k=>PLAN[k].steps[Math.min(D.cur[k]||0,PLAN[k].steps.length-1)];
@@ -340,6 +350,7 @@ async function wake(){if(!C.run||wl||!('wakeLock'in navigator))return;try{wl=awa
 function releaseWake(){if(wl){wl.release();wl=null}}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){if(UI.view==='studio')wake();if(T.iv)tick();cloudSync(true)}else if(C.pc.dirty)cloudSync()});
 window.addEventListener('online',()=>cloudSync());
+setInterval(()=>{if(document.visibilityState==='visible'&&!C.run)cloudSync(true)},45000);
 
 /* ---------- viste ---------- */
 const V={};
@@ -492,12 +503,13 @@ document.addEventListener('click',async e=>{
   case'pcpaste':pcConnect($('#pcode').value);break;
   case'copycode':try{await navigator.clipboard.writeText(C.pc.tok);toast('Chiave copiata: incollala nell’altro dispositivo')}catch(x){toast('Copia non riuscita')}break;
   case'pcsave':C.pc.dirty=true;await cloudSync();toast(C.pc.err?'Salvataggio non riuscito':'Salvato');break;
-  case'pcload':if(!pcOn())break;try{cloudBadge('sync');const r=await pcLoadLatest();if(r&&r.v){if(confirm('Sostituire i dati di questo dispositivo con l’ultimo salvataggio online?')){D=r;await kvSet('data',D);C.pc.dirty=false;await saveCfg();toast('Caricato');rr()}}else toast('Nessun salvataggio trovato')}catch(x){toast('Caricamento non riuscito: '+x.message)}cloudBadge();break;
+  case'pcload':if(!pcOn())break;try{cloudBadge('sync');const r=await pcLoadLatest(true);if(r&&r.v){if(confirm('Sostituire i dati di questo dispositivo con l’ultimo salvataggio online?')){D=r;await kvSet('data',D);C.pc.dirty=false;await saveCfg();toast('Caricato');rr()}}else toast('Nessun salvataggio trovato')}catch(x){toast('Caricamento non riuscito: '+x.message)}cloudBadge();break;
   case'pcoff':if(confirm('Scollegare il salvataggio automatico da questo dispositivo?')){C.pc.tok='';C.pc.err='';await saveCfg();rr()}break;
   case'bkdl':{const bl=new Blob([JSON.stringify(D,null,1)],{type:'application/json'}),f=new File([bl],`studio-piano-backup-${dkey(new Date())}.json`,{type:'application/json'});
     if(navigator.canShare&&navigator.canShare({files:[f]})){try{await navigator.share({files:[f],title:f.name})}catch(x){}}
     else{const u=URL.createObjectURL(bl),l=document.createElement('a');l.href=u;l.download=f.name;l.click();setTimeout(()=>URL.revokeObjectURL(u),2000)}break}
   case'import':$('#fimp').click();break;
+  case'syncnow':if(!pcOn()){go('opzioni');break}seen='';await cloudSync(true);toast(C.pc.err?'Sincronizzazione non riuscita':'Sincronizzato');break;
   case'aggiorna':try{const r=navigator.serviceWorker&&await navigator.serviceWorker.getRegistration();if(r)await r.update();await fetch('./index.html',{cache:'reload'});toast('Aggiornamento…');setTimeout(()=>location.reload(),900)}catch(x){toast('Serve la connessione per aggiornare')}break;
   }
 });
