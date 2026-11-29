@@ -143,7 +143,7 @@ summary::-webkit-details-marker{display:none}
 <input type="file" id="fimp" accept=".json,application/json" hidden>
 <script>
 'use strict';
-const APPV='1.0';
+const APPV='1.1';
 /* ---------- utilità ---------- */
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -206,7 +206,7 @@ function kvGet(k){return new Promise(res=>{try{const r=idb.transaction('kv').obj
 function kvSet(k,val){return new Promise(res=>{try{const t=idb.transaction('kv','readwrite');t.objectStore('kv').put({k,v:JSON.parse(JSON.stringify(val))});t.oncomplete=res;t.onerror=res}catch(e){res()}})}
 
 /* ---------- stato ---------- */
-// D = dati condivisi (vanno su pCloud) · C = impostazioni di questo dispositivo
+// D = dati condivisi (vanno su GitHub) · C = impostazioni di questo dispositivo
 let D={v:1,savedAt:0,cur:{A:0,B:0,C:0},sessions:[],mem:{}};
 let C={tema:'auto',suono:true,pc:{cid:'',tok:'',host:'',fid:null,slot:0,last:null,dirty:false,err:''},run:null};
 const UI={view:'oggi',arg:null,open:null,skip:{},back:null,det:{}};
@@ -215,39 +215,33 @@ const saveRun=()=>{clearTimeout(runT);runT=setTimeout(()=>kvSet('cfg',C),300)};
 const saveCfg=()=>kvSet('cfg',C);
 async function changed(){D.savedAt=Date.now();await kvSet('data',D);C.pc.dirty=true;await saveCfg();cloudSoon()}
 
-/* ---------- pCloud ---------- */
-const PCDIR='/StudioPiano',PCN=i=>`studio-piano-${i}.json`;
-const AUTHERR=[1000,2000,2094,2095];
-async function pcApi(m,params={},opts={}){
-  const u=new URL(`https://${C.pc.host||'api.pcloud.com'}/${m}`);
-  Object.entries({...params,access_token:C.pc.tok}).forEach(([k,x])=>u.searchParams.set(k,x));
-  const r=await fetch(u,opts);const j=await r.json();
-  if(j.result!==0){const e=new Error(j.error||('errore '+j.result));e.code=j.result;throw e}
-  return j;
+/* ---------- salvataggio su GitHub (repository privato) ---------- */
+const GHREPO='MARLIN5660/PIANO-DATI',GHN=i=>`studio-piano-${i}.json`;
+const b64e=s=>btoa(unescape(encodeURIComponent(s))),b64d=s=>decodeURIComponent(escape(atob(String(s).replace(/\s/g,''))));
+async function gh(path,opts={}){
+  const r=await fetch(`https://api.github.com/repos/${C.pc.repo||GHREPO}/contents/${path}`,{cache:'no-store',...opts,headers:{'Accept':'application/vnd.github+json','Authorization':'Bearer '+C.pc.tok,...(opts.headers||{})}});
+  if(r.status===404&&!opts.method)return null;
+  if(!r.ok){const e=new Error(r.status===401?'Chiave non valida o scaduta':r.status===403||r.status===404?'La chiave non ha accesso a '+(C.pc.repo||GHREPO):'Errore GitHub '+r.status);e.code=r.status;throw e}
+  return r.json();
 }
-function pcOn(){return !!(C.pc.tok&&C.pc.host)}
-async function pcFolder(){if(C.pc.fid)return C.pc.fid;const j=await pcApi('createfolderifnotexists',{path:PCDIR});C.pc.fid=j.metadata.folderid;await saveCfg();return C.pc.fid}
+function pcOn(){return !!C.pc.tok}
+async function ghFiles(){const l=await gh('');const m={};(l||[]).forEach(f=>{if(/^studio-piano-[123]\.json$/.test(f.name))m[f.name]=f.sha});return m}
 async function pcSave(){
-  const fid=await pcFolder();const slot=(C.pc.slot%3)+1;
-  const fd=new FormData();fd.append('file',new Blob([JSON.stringify(D)],{type:'application/json'}),PCN(slot));
-  await pcApi('uploadfile',{folderid:fid,filename:PCN(slot),nopartial:1},{method:'POST',body:fd});
+  const fs=await ghFiles(),slot=(C.pc.slot%3)+1,name=GHN(slot);
+  const body={message:'Salvataggio '+new Date().toLocaleString('it-IT'),content:b64e(JSON.stringify(D))};if(fs[name])body.sha=fs[name];
+  await gh(name,{method:'PUT',body:JSON.stringify(body)});
   C.pc.slot=slot;C.pc.last=new Date().toISOString();C.pc.dirty=false;C.pc.err='';await saveCfg();
 }
 async function pcLoadLatest(){
-  const fid=await pcFolder();const j=await pcApi('listfolder',{folderid:fid});
-  const fs=(j.metadata.contents||[]).filter(f=>/^studio-piano-[123]\.json$/.test(f.name)).sort((a,b)=>new Date(b.modified)-new Date(a.modified));
-  if(!fs.length)return null;
-  const l=await pcApi('getfilelink',{fileid:fs[0].fileid});
-  const r=await fetch('https://'+l.hosts[0]+l.path);const data=await r.json();
-  const n=+(fs[0].name.match(/\d/)||[0])[0];if(n)C.pc.slot=n;
-  return data;
+  const fs=await ghFiles();let best=null,bn=0;
+  for(const n of Object.keys(fs)){const f=await gh(n);if(!f)continue;try{const d=JSON.parse(b64d(f.content));if(!best||(d.savedAt||0)>(best.savedAt||0)){best=d;bn=+n.match(/\d/)[0]}}catch(e){}}
+  if(bn)C.pc.slot=bn;return best;
 }
-// unisce i dati di due dispositivi: tutte le sessioni, per ogni passo il dato più recente, il percorso del salvataggio più nuovo
-function merge(a,b){
-  const del=[...new Set([...(a.del||[]),...(b.del||[])])];const ss=new Map();[...(a.sessions||[]),...(b.sessions||[])].forEach(w=>{if(!del.includes(w.id))ss.set(w.id,w)});
-  const mem={...(a.mem||{})};Object.entries(b.mem||{}).forEach(([k,x])=>{if(!mem[k]||(x.data||'')>(mem[k].data||''))mem[k]=x});
-  const nb=(b.savedAt||0)>(a.savedAt||0);
-  return{v:1,savedAt:Math.max(a.savedAt||0,b.savedAt||0),cur:{...(nb?b.cur:a.cur)},sessions:[...ss.values()].sort((x,y)=>x.data<y.data?1:-1),mem,del};
+async function pcConnect(tok){
+  C.pc.tok=String(tok||'').trim();C.pc.err='';if(!C.pc.tok)return toast('Incolla prima la chiave');
+  try{await gh('');C.pc.dirty=true;await saveCfg();toast('Collegato a GitHub');await cloudSync(true)}
+  catch(e){C.pc.tok='';await saveCfg();toast(e.message)}
+  rr();
 }
 let cloudT,busy=false;
 function cloudSoon(){clearTimeout(cloudT);cloudT=setTimeout(cloudSync,2500);cloudBadge()}
@@ -259,7 +253,7 @@ async function cloudSync(first){
       const r=await pcLoadLatest();
       if(r&&r.v){
         const m=merge(D,r),js=JSON.stringify(m);
-        if(js!==JSON.stringify(D)){D=m;await kvSet('data',D);if(UI.view!=='studio')rr(true);toast('Aggiornato dall’ultimo salvataggio su pCloud')}
+        if(js!==JSON.stringify(D)){D=m;await kvSet('data',D);if(UI.view!=='studio')rr(true);toast('Aggiornato dall’ultimo salvataggio')}
         if(js!==JSON.stringify(r))C.pc.dirty=true;
       }
     }
@@ -267,36 +261,19 @@ async function cloudSync(first){
     C.pc.err='';
   }catch(e){
     C.pc.err=e.message||'errore';
-    if(AUTHERR.includes(e.code)){C.pc.tok='';C.pc.fid=null;C.pc.err='Collegamento scaduto: ricollega pCloud in Opzioni'}
+    if(e.code===401){C.pc.err='Chiave scaduta o non valida: incollane una nuova in Opzioni'}
     await saveCfg();
   }
   busy=false;cloudBadge();if(UI.view==='opzioni')rr();
 }
 function cloudBadge(st){
   const b=$('#cloud');if(!b)return;b.className='cloud';
-  if(!pcOn()){b.textContent='pCloud spento';return}
+  if(!pcOn()){b.textContent='☁ spento';return}
   if(st==='sync'){b.textContent='☁ sincronizzo…';return}
   if(C.pc.err){b.textContent='☁ da sistemare';b.classList.add('err');return}
   if(C.pc.dirty){b.textContent=navigator.onLine?'☁ da salvare':'☁ offline';return}
   b.textContent='☁ salvato';b.classList.add('ok');
 }
-function pcConnect(){
-  if(!C.pc.cid.trim())return toast('Prima inserisci il Client ID');
-  const ru=location.origin+location.pathname;
-  location.href=`https://my.pcloud.com/oauth2/authorize?client_id=${encodeURIComponent(C.pc.cid.trim())}&response_type=token&redirect_uri=${encodeURIComponent(ru)}`;
-}
-async function pcFromHash(){
-  if(!location.hash.includes('access_token='))return false;
-  const p=new URLSearchParams(location.hash.slice(1));
-  C.pc.tok=p.get('access_token')||'';C.pc.host=p.get('hostname')||'api.pcloud.com';C.pc.fid=null;C.pc.err='';C.pc.dirty=true;
-  history.replaceState(null,'',location.pathname);await saveCfg();UI.code=true;return true;
-}
-const pcCode=()=>btoa(JSON.stringify({t:C.pc.tok,h:C.pc.host}));
-async function pcUseCode(txt){
-  try{const o=JSON.parse(atob(String(txt).trim()));if(!o.t)throw 0;C.pc.tok=o.t;C.pc.host=o.h||'api.pcloud.com';C.pc.fid=null;C.pc.err='';await saveCfg();toast('pCloud collegato');cloudSync(true)}
-  catch(e){toast('Codice non valido')}
-}
-
 /* ---------- logica ---------- */
 const stepOf=k=>PLAN[k].steps[Math.min(D.cur[k]||0,PLAN[k].steps.length-1)];
 const memKey=(k,i)=>k+'-'+i;
@@ -378,7 +355,7 @@ V.oggi=()=>{
   }
   const lw=D.sessions[0];
   if(lw)h+=`<div class="card li" data-a="wdet" data-id="${lw.id}"><div class="muted small">Ultima sessione</div><b>${fmtDL(lw.data)}</b><div class="muted">${lw.blocchi.map(b=>PLAN[b.k].t).join(' · ')} · ${sessMin(lw)}′</div></div>`;
-  if(!pcOn())h+=`<div class="card"><div class="warn" style="margin-top:0">pCloud non è collegato: i dati restano solo su questo dispositivo.</div><button class="btn" data-a="tab" data-v="opzioni">Collega pCloud</button></div>`;
+  if(!pcOn())h+=`<div class="card"><div class="warn" style="margin-top:0">Il salvataggio automatico non è attivo: i dati restano solo su questo dispositivo.</div><button class="btn" data-a="tab" data-v="opzioni">Attiva il salvataggio</button></div>`;
   return{t:'Studio pianoforte',h};
 };
 function blockCard(b,i,open,cur){
@@ -457,15 +434,14 @@ V.progressi=()=>{
 V.opzioni=()=>{
   let h=`<div class="card"><h3>Aspetto</h3><div class="seg">${[['auto','Automatico'],['light','Chiaro'],['dark','Scuro']].map(([x,l])=>`<button class="${C.tema===x?'on':''}" data-a="tema" data-v="${x}">${l}</button>`).join('')}</div>
   <label class="lbl">Suono a fine timer</label><div class="seg"><button class="${C.suono?'on':''}" data-a="suono" data-v="1">Sì</button><button class="${!C.suono?'on':''}" data-a="suono" data-v="0">No</button></div></div>`;
-  h+=`<div class="card"><h3>Salvataggio su pCloud</h3>`;
-  if(UI.code&&pcOn())h+=`<div class="warn" style="margin-top:0">Collegato! Se usi l’app installata sulla schermata Home, copia questo codice e incollalo lì in Opzioni.</div><button class="btn pri" data-a="copycode">Copia codice di collegamento</button>`;
-  if(pcOn()){h+=`<div class="${C.pc.err?'warn':'muted'}" style="margin-top:6px">${C.pc.err?esc(C.pc.err):`Collegato. Cartella <b>${PCDIR}</b>, tiene gli ultimi 3 salvataggi.<br>Ultimo salvataggio: ${C.pc.last?fmtDL(C.pc.last)+' ore '+fmtH(C.pc.last):'mai'}${C.pc.dirty?' · modifiche da salvare':''}`}</div>
-    <button class="btn pri" data-a="pcsave">Salva ora</button><button class="btn" data-a="pcload">Carica l’ultimo salvataggio</button><button class="btn" data-a="copycode">Copia codice per l’altro dispositivo</button><button class="btn ghost" data-a="pcoff">Scollega</button>`}
-  else h+=`<div class="muted small">Salva da solo a fine sessione e carica l’ultimo salvataggio a ogni apertura, così iPad e telefono restano allineati.</div>
-    <label class="lbl">Client ID della tua app pCloud</label><input data-f="cid" value="${esc(C.pc.cid)}" placeholder="es. AbC123xyz" autocapitalize="off" autocomplete="off">
-    <div class="muted small" style="margin-top:6px">Redirect URI da mettere nell’app pCloud: <b>${esc(location.origin+location.pathname)}</b></div>
-    <button class="btn pri" data-a="pcconnect">Collega pCloud</button>
-    <label class="lbl">Oppure incolla il codice dall’altro dispositivo</label><input id="pcode" placeholder="Codice di collegamento" autocapitalize="off" autocomplete="off"><button class="btn" data-a="pcpaste">Usa codice</button>`;
+  h+=`<div class="card"><h3>Salvataggio automatico</h3>`;
+  if(pcOn()){h+=`<div class="${C.pc.err?'warn':'muted'}" style="margin-top:6px">${C.pc.err?esc(C.pc.err):`Salva su GitHub nel repository privato <b>${esc(C.pc.repo||GHREPO)}</b> e tiene gli ultimi 3 salvataggi.<br>Ultimo salvataggio: ${C.pc.last?fmtDL(C.pc.last)+' ore '+fmtH(C.pc.last):'mai'}${C.pc.dirty?' · modifiche da salvare':''}`}</div>
+    <button class="btn pri" data-a="pcsave">Salva ora</button><button class="btn" data-a="pcload">Carica l’ultimo salvataggio</button><button class="btn" data-a="copycode">Copia la chiave per l’altro dispositivo</button>
+    ${C.pc.err?`<label class="lbl">Nuova chiave</label><input id="pcode" type="password" autocapitalize="off" autocomplete="off" placeholder="github_pat_…"><button class="btn" data-a="pcpaste">Usa questa chiave</button>`:''}
+    <button class="btn ghost" data-a="pcoff">Scollega da questo dispositivo</button>`}
+  else h+=`<div class="muted small">Salva da solo su GitHub, nel repository privato <b>${esc(GHREPO)}</b>, e carica l’ultimo salvataggio a ogni apertura: così iPad e telefono restano allineati.</div>
+    <label class="lbl">Chiave GitHub (token)</label><input id="pcode" type="password" autocapitalize="off" autocomplete="off" placeholder="github_pat_…">
+    <button class="btn pri" data-a="pcpaste">Collega</button>`;
   h+=`</div><div class="card"><h3>Backup a mano</h3><button class="btn" data-a="bkdl">Scarica file di backup</button><button class="btn" data-a="import">Ripristina da file</button></div>
   <div class="muted small" style="text-align:center">Studio pianoforte · versione ${APPV}</div>`;
   return{t:'Opzioni',h};
@@ -510,12 +486,11 @@ document.addEventListener('click',async e=>{
   case'wdel':if(confirm('Eliminare questa sessione?')){D.sessions=D.sessions.filter(w=>w.id!==el.dataset.id);(D.del=D.del||[]).push(el.dataset.id);await changed();go('storico')}break;
   case'tema':C.tema=el.dataset.v;await saveCfg();applyTheme();rr(true);break;
   case'suono':C.suono=el.dataset.v==='1';await saveCfg();rr(true);break;
-  case'pcconnect':await saveCfg();pcConnect();break;
-  case'pcpaste':pcUseCode($('#pcode').value);break;
-  case'copycode':try{await navigator.clipboard.writeText(pcCode());toast('Codice copiato')}catch(x){prompt('Copia questo codice:',pcCode())}break;
-  case'pcsave':C.pc.dirty=true;await cloudSync();toast(C.pc.err?'Salvataggio non riuscito':'Salvato su pCloud');break;
-  case'pcload':if(!pcOn())break;try{cloudBadge('sync');const r=await pcLoadLatest();if(r&&r.v){if(confirm('Sostituire i dati di questo dispositivo con l’ultimo salvataggio su pCloud?')){D=r;await kvSet('data',D);C.pc.dirty=false;await saveCfg();toast('Caricato');rr()}}else toast('Nessun salvataggio trovato')}catch(x){toast('Caricamento non riuscito: '+x.message)}cloudBadge();break;
-  case'pcoff':if(confirm('Scollegare pCloud da questo dispositivo?')){C.pc.tok='';C.pc.fid=null;C.pc.err='';UI.code=false;await saveCfg();rr()}break;
+  case'pcpaste':pcConnect($('#pcode').value);break;
+  case'copycode':try{await navigator.clipboard.writeText(C.pc.tok);toast('Chiave copiata: incollala nell’altro dispositivo')}catch(x){toast('Copia non riuscita')}break;
+  case'pcsave':C.pc.dirty=true;await cloudSync();toast(C.pc.err?'Salvataggio non riuscito':'Salvato');break;
+  case'pcload':if(!pcOn())break;try{cloudBadge('sync');const r=await pcLoadLatest();if(r&&r.v){if(confirm('Sostituire i dati di questo dispositivo con l’ultimo salvataggio online?')){D=r;await kvSet('data',D);C.pc.dirty=false;await saveCfg();toast('Caricato');rr()}}else toast('Nessun salvataggio trovato')}catch(x){toast('Caricamento non riuscito: '+x.message)}cloudBadge();break;
+  case'pcoff':if(confirm('Scollegare il salvataggio automatico da questo dispositivo?')){C.pc.tok='';C.pc.err='';await saveCfg();rr()}break;
   case'bkdl':{const bl=new Blob([JSON.stringify(D,null,1)],{type:'application/json'}),f=new File([bl],`studio-piano-backup-${dkey(new Date())}.json`,{type:'application/json'});
     if(navigator.canShare&&navigator.canShare({files:[f]})){try{await navigator.share({files:[f],title:f.name})}catch(x){}}
     else{const u=URL.createObjectURL(bl),l=document.createElement('a');l.href=u;l.download=f.name;l.click();setTimeout(()=>URL.revokeObjectURL(u),2000)}break}
@@ -527,7 +502,6 @@ document.addEventListener('input',e=>{
   if(f==='bpm'){const n=parseInt(el.value,10);b.bpm=isNaN(n)?null:n;saveRun()}
   else if(f==='nota'){b.nota=el.value.slice(0,500);saveRun()}
   else if(f==='wnota'){C.run.nota=el.value.slice(0,500);saveRun()}
-  else if(f==='cid'){C.pc.cid=el.value;saveRun()}
 });
 document.addEventListener('change',e=>{const el=e.target;if(el.dataset.f==='skip'){UI.skip[el.dataset.k]=!el.checked;rr(true)}});
 document.addEventListener('toggle',e=>{const d=e.target;if(d.dataset&&d.dataset.u)UI.det[d.dataset.u]=d.open},true);
@@ -540,7 +514,7 @@ $('#fimp').addEventListener('change',async e=>{
 /* ---------- avvio ---------- */
 (async()=>{
   try{await openDB();const d=await kvGet('data'),c=await kvGet('cfg');if(d)D=Object.assign(D,d);if(c){C=Object.assign(C,c);C.pc=Object.assign({cid:'',tok:'',host:'',fid:null,slot:0,last:null,dirty:false,err:''},c.pc||{})}}catch(e){}
-  const fromAuth=await pcFromHash();
+  const fromAuth=false;
   applyTheme();go(fromAuth?'opzioni':C.run?'studio':'oggi');
   cloudSync(true);
   if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
